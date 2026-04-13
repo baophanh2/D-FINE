@@ -14,7 +14,7 @@ import torch
 
 from ..misc import dist_utils, stats
 from ._solver import BaseSolver
-from .det_engine import evaluate, train_one_epoch
+from .det_engine import evaluate, train_one_epoch, evaluate_onnx
 
 
 class DetSolver(BaseSolver):
@@ -226,3 +226,32 @@ class DetSolver(BaseSolver):
             )
 
         return
+
+    def val_onnx(self, onnx_path: str):
+            """
+            Evaluate an ONNX model using the existing PyTorch dataloader and COCO evaluator.
+            """
+            print(f"--- Starting ONNX Evaluation for: {onnx_path} ---")
+            
+            # Note: We don't need self.eval(), self.model, EMA, or self.criterion here.
+            # We pass the components directly to the evaluate_onnx function we created earlier.
+            self.eval()
+            
+            test_stats, coco_evaluator = evaluate_onnx(
+                onnx_path=onnx_path,
+                postprocessor=self.postprocessor,
+                data_loader=self.val_dataloader,
+                coco_evaluator=self.evaluator,
+                device=self.device,
+                epoch=-1,
+                use_wandb=False,
+                output_dir=self.output_dir
+            )
+
+            # Save the evaluation results just like the standard PyTorch val() method
+            if self.output_dir:
+                dist_utils.save_on_master(
+                    coco_evaluator.coco_eval["bbox"].eval, self.output_dir / "eval_onnx.pth"
+                )
+
+            return

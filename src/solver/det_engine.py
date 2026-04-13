@@ -17,11 +17,43 @@ from torch.cuda.amp.grad_scaler import GradScaler
 from torch.utils.tensorboard import SummaryWriter
 
 from ..data import CocoEvaluator
-from ..data.dataset import mscoco_category2label
+from ..data.dataset import mscoco_category2label, mscoco_label2category
 from ..misc import MetricLogger, SmoothedValue, dist_utils, save_samples
 from ..optim import ModelEMA, Warmup
 from .validator import Validator, scale_boxes
+import onnxruntime as ort
+from typing import List, Dict
 
+class ONNXDFineWrapper:
+    def __init__(self, onnx_path: str, device: str = "cuda"):
+        self.device = device
+        providers = ['CUDAExecutionProvider'] if "cuda" in str(device) else ['CPUExecutionProvider']
+        self.session = ort.InferenceSession(onnx_path, providers=providers)
+        
+        # Get ALL input names (e.g., ['images', 'orig_target_sizes'])
+        self.input_names = [inp.name for inp in self.session.get_inputs()]
+        self.output_names = [out.name for out in self.session.get_outputs()]
+
+    def eval(self):
+        pass
+
+    def __call__(self, samples: torch.Tensor, orig_target_sizes: torch.Tensor) -> Dict[str, torch.Tensor]:
+        # Always feed the images (the first expected input)
+        input_feed = {self.input_names[0]: samples.cpu().numpy()}
+        
+        # If the ONNX graph expects orig_target_sizes (the second expected input), add it to the feed
+        if len(self.input_names) > 1:
+            input_feed[self.input_names[1]] = orig_target_sizes.cpu().numpy()
+        
+        # Run inference
+        ort_outs = self.session.run(None, input_feed)
+        
+        # Reconstruct the output dictionary
+        outputs = {
+            name: torch.from_numpy(val).to(self.device) 
+            for name, val in zip(self.output_names, ort_outs)
+        }
+        return outputs
 
 def train_one_epoch(
     model: torch.nn.Module,
@@ -247,9 +279,191 @@ def evaluate(
     if coco_evaluator is not None:
         coco_evaluator.accumulate()
         coco_evaluator.summarize()
-
+    if "bbox" in coco_evaluator.coco_eval:
+                print("\n" + "="*40)
+                print("PER-CLASS AVERAGE PRECISION (AP 50:95)")
+                print("="*40)
+                
+                coco_eval = coco_evaluator.coco_eval["bbox"]
+                
+                # Pycocotools precision matrix shape: [T, R, K, A, M]
+                # T=IoU Thresholds, R=Recall Thresholds, K=Classes, A=Area (0=all), M=MaxDets (2=100)
+                precisions = coco_eval.eval["precision"]
+                category_ids = coco_eval.params.catIds
+                
+                # Map the IDs back to your names
+                mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+                
+                per_class_stats = {}
+                for i, cat_id in enumerate(category_ids):
+                    # Extract precision array for this specific class
+                    # Area='all' (index 0), MaxDetections=100 (index 2)
+                    p = precisions[:, :, i, 0, 2]
+                    
+                    # In pycocotools, -1 means there was no ground truth for this class
+                    p = p[p > -1]
+                    
+                    class_name = mscoco_category2name.get(cat_id, f"Unknown_{cat_id}")
+                    
+                    if len(p) > 0:
+                        ap = p.mean().item()
+                        print(f"{class_name.ljust(15)} (ID: {cat_id}): {ap:.4f}")
+                        per_class_stats[f"AP_{class_name}"] = ap
+                    else:
+                        print(f"{class_name.ljust(15)} (ID: {cat_id}): No Data")
+                        per_class_stats[f"AP_{class_name}"] = 0.0
+                        
+                print("="*40 + "\n")   
     stats = {}
     # stats = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+    if coco_evaluator is not None:
+        if "bbox" in iou_types:
+            stats["coco_eval_bbox"] = coco_evaluator.coco_eval["bbox"].stats.tolist()
+        if "segm" in iou_types:
+            stats["coco_eval_masks"] = coco_evaluator.coco_eval["segm"].stats.tolist()
+
+    return stats, coco_evaluator
+
+@torch.no_grad()
+def evaluate_onnx(
+    onnx_path: str,
+    postprocessor,
+    data_loader,
+    coco_evaluator: CocoEvaluator,
+    device,
+    epoch: int,
+    use_wandb: bool,
+    **kwargs,
+):
+
+    # Initialize our ONNX wrapper instead of a PyTorch model
+    model = ONNXDFineWrapper(onnx_path, device=device)
+    
+    coco_evaluator.cleanup()
+
+    # Assuming MetricLogger and dist_utils are imported in your script
+    metric_logger = MetricLogger(delimiter="  ")
+    header = "Test ONNX:"
+    iou_types = coco_evaluator.iou_types
+
+    gt: List[Dict[str, torch.Tensor]] = []
+    preds: List[Dict[str, torch.Tensor]] = []
+
+    output_dir = kwargs.get("output_dir", None)
+    num_visualization_sample_batch = kwargs.get("num_visualization_sample_batch", 1)
+
+    for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, 10, header)):
+        global_step = epoch * len(data_loader) + i
+
+        if global_step < num_visualization_sample_batch and output_dir is not None and dist_utils.is_main_process():
+            # Assuming save_samples is available
+            save_samples(samples, targets, output_dir, "val", normalized=False, box_fmt="xyxy")
+
+        samples = samples.to(device)
+        targets = [{k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in t.items()} for t in targets]
+
+        # Extract orig_target_sizes BEFORE calling the ONNX model
+        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0).to(device)
+
+        # Pass BOTH samples and orig_target_sizes to the ONNX wrapper
+        outputs = model(samples, orig_target_sizes)
+
+        # Handle post-processing (You can leave this unchanged, the logic still holds)
+        
+        if "labels" in outputs and "boxes" in outputs and "scores" in outputs:
+            # Case A: Model was exported with `deploy_mode=True`
+            results = []
+            for lab, box, sco in zip(outputs["labels"], outputs["boxes"], outputs["scores"]):
+                
+                if postprocessor.remap_mscoco_category:
+                    lab = (
+                        torch.tensor([mscoco_label2category[int(x.item())] for x in lab.flatten()])
+                        .to(lab.device)
+                        .reshape(lab.shape)
+                    )
+                results.append(dict(labels=lab, boxes=box, scores=sco))
+        else:
+            # Case B: Model was exported as raw
+            results = postprocessor(outputs, orig_target_sizes)
+
+        res = {target["image_id"].item(): output for target, output in zip(targets, results)}
+        
+        if coco_evaluator is not None:
+            coco_evaluator.update(res)
+
+        # Validator format for metrics
+        for idx, (target, result) in enumerate(zip(targets, results)):
+            gt.append(
+                {
+                    "boxes": scale_boxes(  # Assuming scale_boxes is imported
+                        target["boxes"],
+                        (target["orig_size"][1], target["orig_size"][0]),
+                        (samples[idx].shape[-1], samples[idx].shape[-2]),
+                    ),
+                    "labels": target["labels"],
+                }
+            )
+            
+            # Assuming mscoco_category2label is available if remap is true
+            labels = (
+                torch.tensor([mscoco_category2label[int(x.item())] for x in result["labels"].flatten()])
+                .to(result["labels"].device)
+                .reshape(result["labels"].shape)
+            ) if postprocessor.remap_mscoco_category else result["labels"]
+            
+            preds.append(
+                {"boxes": result["boxes"], "labels": labels, "scores": result["scores"]}
+            )
+
+    # Compute metrics (Assuming Validator is imported)
+    metrics = Validator(gt, preds).compute_metrics()
+    print("Metrics:", metrics)
+
+    metric_logger.synchronize_between_processes()
+    print("Averaged stats:", metric_logger)
+    
+    if coco_evaluator is not None:
+        coco_evaluator.synchronize_between_processes()
+        coco_evaluator.accumulate()
+        coco_evaluator.summarize()
+
+    if "bbox" in coco_evaluator.coco_eval:
+                print("\n" + "="*40)
+                print("PER-CLASS AVERAGE PRECISION (AP 50:95)")
+                print("="*40)
+                
+                coco_eval = coco_evaluator.coco_eval["bbox"]
+                
+                # Pycocotools precision matrix shape: [T, R, K, A, M]
+                # T=IoU Thresholds, R=Recall Thresholds, K=Classes, A=Area (0=all), M=MaxDets (2=100)
+                precisions = coco_eval.eval["precision"]
+                category_ids = coco_eval.params.catIds
+                
+                # Map the IDs back to your names
+                mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+                
+                per_class_stats = {}
+                for i, cat_id in enumerate(category_ids):
+                    # Extract precision array for this specific class
+                    # Area='all' (index 0), MaxDetections=100 (index 2)
+                    p = precisions[:, :, i, 0, 2]
+                    
+                    # In pycocotools, -1 means there was no ground truth for this class
+                    p = p[p > -1]
+                    
+                    class_name = mscoco_category2name.get(cat_id, f"Unknown_{cat_id}")
+                    
+                    if len(p) > 0:
+                        ap = p.mean().item()
+                        print(f"{class_name.ljust(15)} (ID: {cat_id}): {ap:.4f}")
+                        per_class_stats[f"AP_{class_name}"] = ap
+                    else:
+                        print(f"{class_name.ljust(15)} (ID: {cat_id}): No Data")
+                        per_class_stats[f"AP_{class_name}"] = 0.0
+                        
+                print("="*40 + "\n")   
+
+    stats = {}
     if coco_evaluator is not None:
         if "bbox" in iou_types:
             stats["coco_eval_bbox"] = coco_evaluator.coco_eval["bbox"].stats.tolist()

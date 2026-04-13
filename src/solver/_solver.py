@@ -30,86 +30,7 @@ class BaseSolver(object):
     def __init__(self, cfg: BaseConfig) -> None:
         self.cfg = cfg
         self.obj365_ids = [
-            0,
-            46,
-            5,
-            58,
-            114,
-            55,
-            116,
-            65,
-            21,
-            40,
-            176,
-            127,
-            249,
-            24,
-            56,
-            139,
-            92,
-            78,
-            99,
-            96,
-            144,
-            295,
-            178,
-            180,
-            38,
-            39,
-            13,
-            43,
-            120,
-            219,
-            148,
-            173,
-            165,
-            154,
-            137,
-            113,
-            145,
-            146,
-            204,
-            8,
-            35,
-            10,
-            88,
-            84,
-            93,
-            26,
-            112,
-            82,
-            265,
-            104,
-            141,
-            152,
-            234,
-            143,
-            150,
-            97,
-            2,
-            50,
-            25,
-            75,
-            98,
-            153,
-            37,
-            73,
-            115,
-            132,
-            106,
-            61,
-            163,
-            134,
-            277,
-            81,
-            133,
-            18,
-            94,
-            30,
-            169,
-            70,
-            328,
-            226,
+            1, 3, 5
         ]
 
     def _setup(self):
@@ -327,6 +248,15 @@ class BaseSolver(object):
         adjusted_tensor.requires_grad = False
 
         if pretrain_tensor.size() > cur_tensor.size():
+            """
+            0: 1
+            1: 3
+            2: 5
+
+            adjusted_tensor[0] = pretrain_tensor[1+1]
+            adjusted_tensor[1] = pretrain_tensor[3+1]
+            adjusted_tensor[2] = pretrain_tensor[5+1]
+            """
             for coco_id, obj_id in enumerate(self.obj365_ids):
                 adjusted_tensor[coco_id] = pretrain_tensor[obj_id + 1]
         else:

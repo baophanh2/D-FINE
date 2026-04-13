@@ -5,7 +5,7 @@ evaluator:
   iou_types: ['bbox', ]
 
 num_classes: 366
-remap_mscoco_category: False
+remap_mscoco_category: True
 
 train_dataloader:
   type: DataLoader

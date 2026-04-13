@@ -4,15 +4,15 @@ evaluator:
   type: CocoEvaluator
   iou_types: ['bbox', ]
 
-num_classes: 777 # your dataset classes
-remap_mscoco_category: False
+num_classes: 3 # your dataset classes
+remap_mscoco_category: True
 
 train_dataloader:
   type: DataLoader
   dataset:
     type: CocoDetection
-    img_folder: /data/yourdataset/train
-    ann_file: /data/yourdataset/train/train.json
+    img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/train2017  
+    ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/train_instances.json
     return_masks: False
     transforms:
       type: Compose
@@ -28,8 +28,8 @@ val_dataloader:
   type: DataLoader
   dataset:
     type: CocoDetection
-    img_folder: /data/yourdataset/val
-    ann_file: /data/yourdataset/val/val.json
+    img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/val2017
+    ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/val_instances.json
     return_masks: False
     transforms:
       type: Compose
