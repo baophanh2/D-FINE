@@ -11,8 +11,44 @@ train_dataloader:
   type: DataLoader
   dataset:
     type: CocoDetection
-    img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/train2017  
-    ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/train_instances.json
+    # v0.0
+    # img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/train2017  
+    # ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/train_instances.json
+    
+    # v0.1
+    # img_folder: /home/bao.phan/workspace/h2-cybertron/filter_sahi_aHuynh_preprocessed_cropped/train_val/train2017
+    # ann_file: /home/bao.phan/workspace/h2-cybertron/filter_sahi_aHuynh_preprocessed_cropped/train_val/annotations/train_instances.json
+    
+    # v0.2
+    # img_folder: /data1/workspace/bao.phan/data/dfine/train/images
+    # ann_file: /data1/workspace/bao.phan/data/dfine/train/instances_default_cybertron.json
+    
+    # v0.3: EP+FE
+    # img_folder: /data1/workspace/bao.phan/data/v0.3/dfine/train/images
+    # ann_file: /data1/workspace/bao.phan/data/v0.3/dfine/train/instances_default_cybertron.json
+
+    # v0.4: FP 
+    # img_folder: /data1/workspace/bao.phan/data/v0.4/dfine/train/images
+    # ann_file: /data1/workspace/bao.phan/data/v0.4/dfine/train/instances_default_cybertron.json
+
+    # full+partialv0.1: ep+fe 
+    # img_folder: /data1/workspace/bao.phan/data/full+partialv0.1/ep+fe/images
+    # ann_file: /data1/workspace/bao.phan/data/full+partialv0.1/ep+fe/annotations/instances_default.json
+
+    # full+partialv0.1: fp
+    # img_folder: /data1/workspace/bao.phan/data/full+partialv0.1/fp/images
+    # ann_file: /data1/workspace/bao.phan/data/full+partialv0.1/fp/annotations/instances_default.json
+    
+    # train overfit on test set 
+    # img_folder: /data1/workspace/bao.phan/data/v0.3/dfine/test/images
+    # ann_file: /data1/workspace/bao.phan/data/v0.3/dfine/test/instances_default.json
+
+    # train overfit on both train+test_fullonly 
+    # img_folder: /data1/workspace/bao.phan/data/train+test_fullonly/ep/images
+    # ann_file: /data1/workspace/bao.phan/data/train+test_fullonly/ep/annotations/instances_default.json
+    # train overfit on both train+test v0.2.0 
+    img_folder: /data1/workspace/bao.phan/data/NamTran/preprocessed/nofiltered-cropped-merged-v0.2.0-all/elevation_plan/dfine/train_test/images 
+    ann_file: /data1/workspace/bao.phan/data/NamTran/preprocessed/nofiltered-cropped-merged-v0.2.0-all/elevation_plan/dfine/train_test/annotations/instances_default.json
     return_masks: False
     transforms:
       type: Compose
@@ -28,8 +64,29 @@ val_dataloader:
   type: DataLoader
   dataset:
     type: CocoDetection
-    img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/val2017
-    ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/val_instances.json
+    # v0.0
+    # img_folder: /home/bao.phan/workspace/D-FINE/dataset/train_val/val2017
+    # ann_file: /home/bao.phan/workspace/D-FINE/dataset/train_val/annotations/val_instances.json
+    
+    # v0.1
+    # img_folder: /home/bao.phan/workspace/h2-cybertron/filter_sahi_aHuynh_preprocessed_cropped/train_val/val2017
+    # ann_file: /home/bao.phan/workspace/h2-cybertron/filter_sahi_aHuynh_preprocessed_cropped/train_val/annotations/val_instances.json
+
+    # v0.2
+    # img_folder: /data1/workspace/bao.phan/data/dfine/test/images
+    # ann_file: /data1/workspace/bao.phan/data/dfine/test/instances_default_cybertron.json
+    
+    # v0.3: EP+FE
+    img_folder: /data1/workspace/bao.phan/data/v0.3/dfine/test/images
+    ann_file: /data1/workspace/bao.phan/data/v0.3/dfine/test/instances_default.json
+    
+    # v0.4: FP
+    # img_folder: /data1/workspace/bao.phan/data/v0.4/dfine/test/images 
+    # ann_file: /data1/workspace/bao.phan/data/v0.4/dfine/test/instances_default.json
+    # test on new test set 
+
+    img_folder: /data1/workspace/bao.phan/data/NamTran/preprocessed/nofiltered-cropped-merged-v0.2.0-all/elevation_plan/dfine/test/images
+    ann_file: /data1/workspace/bao.phan/data/NamTran/preprocessed/nofiltered-cropped-merged-v0.2.0-all/elevation_plan/dfine/test/instances_default.json
     return_masks: False
     transforms:
       type: Compose

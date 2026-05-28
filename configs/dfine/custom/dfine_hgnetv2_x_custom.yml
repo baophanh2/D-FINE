@@ -43,7 +43,7 @@ optimizer:
 
 
 # Increase to search for the optimal ema
-epochs: 80 # 72 + 2n
+epochs: 200 #80 # 72 + 2n
 train_dataloader:
   dataset:
     transforms:

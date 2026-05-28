@@ -225,6 +225,7 @@ def evaluate(
         outputs = model(samples)
         # with torch.autocast(device_type=str(device)):
         #     outputs = model(samples)
+            
 
         # TODO (lyuwenyu), fix dataset converted using `convert_to_coco_api`?
         orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
@@ -292,7 +293,11 @@ def evaluate(
                 category_ids = coco_eval.params.catIds
                 
                 # Map the IDs back to your names
-                mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+                # old
+                # mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+                # new: v0.2.0
+                mscoco_category2name = {3: "column", 2: "girder", 25: "beam"}
+
                 
                 per_class_stats = {}
                 for i, cat_id in enumerate(category_ids):
@@ -439,8 +444,12 @@ def evaluate_onnx(
                 precisions = coco_eval.eval["precision"]
                 category_ids = coco_eval.params.catIds
                 
-                # Map the IDs back to your names
-                mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+                # Map the IDs back to your names, old 
+                # mscoco_category2name = {1: "column", 3: "girder", 5: "beam"}
+
+                # new 
+                mscoco_category2name = {3: "column", 2: "girder", 25: "beam"}
+
                 
                 per_class_stats = {}
                 for i, cat_id in enumerate(category_ids):

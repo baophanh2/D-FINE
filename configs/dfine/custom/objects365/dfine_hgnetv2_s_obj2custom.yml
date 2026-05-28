@@ -35,12 +35,12 @@ optimizer:
   params:
     -
       params: '^(?=.*backbone)(?!.*norm|bn).*$'
-      # lr: 0.000125
-      lr: 0.000025
+      lr: 0.000125
+      # lr: 0.000025
     -
       params: '^(?=.*backbone)(?=.*norm|bn).*$'
-      # lr: 0.000125
-      lr: 0.000025
+      lr: 0.000125
+      # lr: 0.000025
       weight_decay: 0.
     -
       params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn|bias)).*$'
@@ -51,14 +51,14 @@ optimizer:
   weight_decay: 0.000125
 
 
-epochs: 64 # Early stop
+epochs: 128 # Early stop
 train_dataloader:
   dataset:
     transforms:
       policy:
-        epoch: 56
+        epoch: 112
   collate_fn:
-    stop_epoch: 56
+    stop_epoch: 12
     ema_restart_decay: 0.9999
     base_size_repeat: 10
 

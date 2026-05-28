@@ -14,7 +14,7 @@ def main(args) -> None:
 
     
     solver.val_onnx(ONNX_MODEL_PATH)
-    solver.val()
+    # solver.val()
 
 if __name__ == "__main__":
     

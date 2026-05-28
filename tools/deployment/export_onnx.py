@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 
 from src.core import YAMLConfig
-
+INPUT_SIZE: int = 1280
 
 def main(
     args,
@@ -55,8 +55,8 @@ def main(
 
     model = Model()
 
-    data = torch.rand(32, 3, 640, 640)
-    size = torch.tensor([[640, 640]])
+    data = torch.rand(32, 3, INPUT_SIZE, INPUT_SIZE)
+    size = torch.tensor([[INPUT_SIZE, INPUT_SIZE]])
     _ = model(data, size)
 
     dynamic_axes = {
@@ -92,7 +92,7 @@ def main(
         import onnxsim
 
         dynamic = True
-        # input_shapes = {'images': [1, 3, 640, 640], 'orig_target_sizes': [1, 2]} if dynamic else None
+        # input_shapes = {'images': [1, 3, INPUT_SIZE, INPUT_SIZE], 'orig_target_sizes': [1, 2]} if dynamic else None
         input_shapes = {"images": data.shape, "orig_target_sizes": size.shape} if dynamic else None
         onnx_model_simplify, check = onnxsim.simplify(output_file, test_input_shapes=input_shapes)
         onnx.save(onnx_model_simplify, output_file)

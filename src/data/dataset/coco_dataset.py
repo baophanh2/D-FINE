@@ -198,11 +198,18 @@ class ConvertCocoPolysToMask(object):
         # target["size"] = torch.as_tensor([int(w), int(h)])
 
         return image, target
+# old 
+# mscoco_category2name = {
+#     1: "column", 
+#     3: "girder", 
+#     5: "beam"
+# }
 
+# new 
 mscoco_category2name = {
-    1: "column", 
-    3: "girder", 
-    5: "beam"
+    3: "column", 
+    2: "girder", 
+    25: "beam"
 }
 
 # mscoco_category2name = {

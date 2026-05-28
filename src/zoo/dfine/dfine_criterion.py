@@ -112,6 +112,33 @@ class DFINECriterion(nn.Module):
         loss = F.binary_cross_entropy_with_logits(
             src_logits, target_score, weight=weight, reduction="none"
         )
+        # ====================
+        # -- DEBUGGING CODE 
+        # ====================
+        # with torch.no_grad():
+        #     batch_size, num_queries = src_logits.shape[:2]
+        #     # 1. Create a boolean mask where True = Background (Unmatched)
+        #     unmatched_mask = torch.ones((batch_size, num_queries), dtype=torch.bool,device=src_logits.device)
+        #     batch_idx, src_idx = idx 
+        #     unmatched_mask[batch_idx, src_idx] = False # Set matched queries to False 
+
+        #     # 2. Find "Hard FPs" (Background queries with high confidence, e.g. > 0.5) 
+        #     max_scores, _ = pred_score.max(dim=-1)
+        #     hard_fp_mask = unmatched_mask & (max_scores > 0.5) 
+
+        #     if hard_fp_mask.any():
+        #         # 3. Extract exact loss, coordinates, and scores 
+        #         # Sum the loss across the num_classes dimension to get the total penalty per query 
+        #         fp_exact_loss = loss[hard_fp_mask].sum(dim=-1)
+        #         fp_boxes = outputs["pred_boxes"][hard_fp_mask]
+        #         fp_scores = max_scores[hard_fp_mask] 
+
+        #         print(f"\n[DEBUG] --- VFL Penalty for Hard FPs ---")
+        #         print(f"Total Hard FPs in batch: {hard_fp_mask.sum().item()}")
+        #         print(f"Confidence Scores: {fp_scores}")
+        #         print(f"Bounding Boxes (cx, cy, w, h): {fp_boxes}")
+        #         print(f"Exact VFL Penalty for these FPs: {fp_exact_loss}")
+
         loss = loss.mean(1).sum() * src_logits.shape[1] / num_boxes
         return {"loss_vfl": loss}
 

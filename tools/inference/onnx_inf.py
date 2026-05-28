@@ -1,7 +1,7 @@
 """
 Copyright (c) 2024 The D-FINE Authors. All Rights Reserved.
 """
-
+import os
 import cv2
 import numpy as np
 import onnxruntime as ort
@@ -24,10 +24,44 @@ def resize_with_aspect_ratio(image, size, interpolation=Image.BILINEAR):
     return new_image, ratio, (size - new_width) // 2, (size - new_height) // 2
 
 
+# def draw(images, labels, boxes, scores, ratios, paddings, thrh=0.4):
+#     result_images = []
+#     for i, im in enumerate(images):
+#         draw = ImageDraw.Draw(im)
+#         scr = scores[i]
+#         lab = labels[i][scr > thrh]
+#         box = boxes[i][scr > thrh]
+#         scr = scr[scr > thrh]
+
+#         ratio = ratios[i]
+#         pad_w, pad_h = paddings[i]
+
+#         for lbl, bb in zip(lab, box):
+#             # Adjust bounding boxes according to the resizing and padding
+#             bb = [
+#                 (bb[0] - pad_w) / ratio,
+#                 (bb[1] - pad_h) / ratio,
+#                 (bb[2] - pad_w) / ratio,
+#                 (bb[3] - pad_h) / ratio,
+#             ]
+#             draw.rectangle(bb, outline="red")
+#             draw.text((bb[0], bb[1]), text=str(lbl), fill="blue")
+
+#         result_images.append(im)
+#     return result_images
 def draw(images, labels, boxes, scores, ratios, paddings, thrh=0.4):
+    # Define the mapping for classes to names and colors.
+    # NOTE: You may need to change the integer keys (0, 1, 2) 
+    # to match the exact class IDs your model outputs.
+    class_mapping = {
+        0: {"name": "column", "color": "red"},
+        1: {"name": "girder", "color": "green"},
+        2: {"name": "beam", "color": "blue"}
+    }
+
     result_images = []
     for i, im in enumerate(images):
-        draw = ImageDraw.Draw(im)
+        draw_ctx = ImageDraw.Draw(im)
         scr = scores[i]
         lab = labels[i][scr > thrh]
         box = boxes[i][scr > thrh]
@@ -38,20 +72,53 @@ def draw(images, labels, boxes, scores, ratios, paddings, thrh=0.4):
 
         for lbl, bb in zip(lab, box):
             # Adjust bounding boxes according to the resizing and padding
-            bb = [
+            bb_adjusted = [
                 (bb[0] - pad_w) / ratio,
                 (bb[1] - pad_h) / ratio,
                 (bb[2] - pad_w) / ratio,
                 (bb[3] - pad_h) / ratio,
             ]
-            draw.rectangle(bb, outline="red")
-            draw.text((bb[0], bb[1]), text=str(lbl), fill="blue")
+            
+            # Extract class information based on the label ID
+            lbl_val = int(lbl) # Ensure the label is treated as an integer
+            
+            # Fetch the name and color, fallback to default if ID is not in mapping
+            class_info = class_mapping.get(lbl_val, {"name": f"class_{lbl_val}", "color": "white"})
+            class_name = class_info["name"]
+            color = class_info["color"]
+
+            # Draw rectangle and text with the class-specific color
+            draw_ctx.rectangle(bb_adjusted, outline=color, width=2)
+            
+            # Added a slight vertical offset for the text so it doesn't overlap the top line
+            draw_ctx.text((bb_adjusted[0], max(0, bb_adjusted[1] - 12)), text=class_name, fill=color)
 
         result_images.append(im)
     return result_images
 
+# def process_image(sess, im_pil):
+#     # Resize image while preserving aspect ratio
+#     resized_im_pil, ratio, pad_w, pad_h = resize_with_aspect_ratio(im_pil, 640)
+#     orig_size = torch.tensor([[resized_im_pil.size[1], resized_im_pil.size[0]]])
 
-def process_image(sess, im_pil):
+#     transforms = T.Compose(
+#         [
+#             T.ToTensor(),
+#         ]
+#     )
+#     im_data = transforms(resized_im_pil).unsqueeze(0)
+
+#     output = sess.run(
+#         output_names=None,
+#         input_feed={"images": im_data.numpy(), "orig_target_sizes": orig_size.numpy()},
+#     )
+
+#     labels, boxes, scores = output
+
+#     result_images = draw([im_pil], labels, boxes, scores, [ratio], [(pad_w, pad_h)])
+#     result_images[0].save("onnx_result.jpg")
+#     print("Image processing complete. Result saved as 'result.jpg'.")
+def process_image(sess, im_pil, image_path):
     # Resize image while preserving aspect ratio
     resized_im_pil, ratio, pad_w, pad_h = resize_with_aspect_ratio(im_pil, 640)
     orig_size = torch.tensor([[resized_im_pil.size[1], resized_im_pil.size[0]]])
@@ -69,11 +136,25 @@ def process_image(sess, im_pil):
     )
 
     labels, boxes, scores = output
-
     result_images = draw([im_pil], labels, boxes, scores, [ratio], [(pad_w, pad_h)])
-    result_images[0].save("onnx_result.jpg")
-    print("Image processing complete. Result saved as 'result.jpg'.")
 
+    # --- New Directory and File Handling ---
+    
+    # 1. Extract the basename (e.g., 'my_image.jpg' from 'data/inputs/my_image.jpg')
+    basename = os.path.basename(image_path)
+    
+    # 2. Define the output directory
+    output_dir = os.path.join("output", "onnx")
+    
+    # 3. Ensure the output directory exists (creates it if it doesn't)
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # 4. Construct the final save path
+    save_path = os.path.join(output_dir, basename)
+
+    # Save and notify
+    result_images[0].save(save_path)
+    print(f"Image processing complete. Result saved to: '{save_path}'")
 
 def process_video(sess, video_path):
     cap = cv2.VideoCapture(video_path)
@@ -145,7 +226,7 @@ def main(args):
     try:
         # Try to open the input as an image
         im_pil = Image.open(input_path).convert("RGB")
-        process_image(sess, im_pil)
+        process_image(sess, im_pil,input_path)
     except IOError:
         # Not an image, process as video
         process_video(sess, input_path)
