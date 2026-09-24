@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unified sliced full-image evaluation for D-FINE (HBB, COCO).
 
 Combines the best of its two predecessors:
@@ -23,6 +22,13 @@ Pipeline:
   5. Evaluate with the official COCO API.
   6. Report per-image tp/fp/fn at --eval-iou-thr and worst-by-FN.
 
+Backends:
+  - torch: -r points at a .pth checkpoint (default).
+  - onnx: -r points at a .onnx file (auto-detected by extension, or force
+    with --backend onnx). The graph must match tools/deployment/export_onnx.py:
+    inputs "images" [N,3,H,W] and "orig_target_sizes" [N,2]; outputs
+    "labels", "boxes", "scores".
+
 Usage:
   CUDA_VISIBLE_DEVICES=7 python tools/inference/full_image_eval.py \
     -c ${CONFIG} \
@@ -33,6 +39,11 @@ Usage:
     --batch-size 8 \
     --save-preds output/full_image_predictions.json \
     --save-json output/full_image_metrics.json
+
+  # same run, but with an ONNX model (-r points at the .onnx file)
+  python tools/inference/eval_coco_4msc_full_image.py \
+    -c ${CONFIG} -r weight/dfine_slim.onnx \
+    --images <...> --annotations <...> --device cuda
 """
 
 from __future__ import annotations
@@ -50,15 +61,15 @@ import torch.nn as nn
 import torchvision
 import torchvision.transforms as T
 from PIL import Image, ImageDraw
-from pycocotools.coco import COCO
-from pycocotools.cocoeval import COCOeval
+# from pycocotools.coco import COCO
+# from pycocotools.cocoeval import COCOeval
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.core import YAMLConfig
 from src.data.dataset import mscoco_label2category
-
+from faster_coco_eval import COCO, COCOeval_faster
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 logger = logging.getLogger("dfine-full-image-eval")
 
@@ -99,8 +110,91 @@ class DeployedDFINE(nn.Module):
         return self.postprocessor(outputs, orig_target_sizes=original_sizes)
 
 
-def load_model(config_path: Path, checkpoint_path: Path, device: torch.device):
-    """Build the deployed (labels, boxes, scores) model + config info."""
+class ONNXDFINE:
+    """Inference-only D-FINE running through onnxruntime.
+
+    Mirrors DeployedDFINE's calling convention so the rest of the pipeline is
+    unchanged: __call__(images, original_sizes) -> (labels, boxes, scores) as
+    torch tensors (onnxruntime returns numpy arrays on CPU).
+
+    Expected graph (see tools/deployment/export_onnx.py):
+      inputs   "images" [N,3,H,W] fp32, "orig_target_sizes" [N,2] int64
+      outputs  "labels", "boxes", "scores" (batch-first)
+    """
+
+    def __init__(self, onnx_path: Path, device: torch.device):
+        import onnxruntime as ort
+
+        self.device = device
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if device.type == "cuda"
+            else ["CPUExecutionProvider"]
+        )
+        try:
+            self.session = ort.InferenceSession(str(onnx_path), providers=providers)
+        except (ValueError, RuntimeError):
+            logger.warning(
+                "Failed to create ONNX session with %s; falling back to CPU "
+                "(is onnxruntime-gpu installed?)", providers,
+            )
+            self.session = ort.InferenceSession(
+                str(onnx_path), providers=["CPUExecutionProvider"]
+            )
+
+        inputs = self.session.get_inputs()
+        if len(inputs) < 2:
+            raise ValueError(
+                f"Expected at least 2 ONNX inputs, got {len(inputs)}. Export D-FINE "
+                "with inputs ['images', 'orig_target_sizes'] and outputs "
+                "['labels', 'boxes', 'scores'] (see tools/deployment/export_onnx.py)."
+            )
+        by_input_name = {i.name: i for i in inputs}
+        self.images_input = next(
+            (k for k in by_input_name if "image" in k.lower()), inputs[0].name
+        )
+        self.sizes_input = next(
+            (k for k in by_input_name if "orig" in k.lower() or "size" in k.lower()),
+            inputs[1].name,
+        )
+
+        outputs = self.session.get_outputs()
+        if len(outputs) < 3:
+            raise ValueError(
+                f"Expected at least 3 ONNX outputs, got {len(outputs)}. Export D-FINE "
+                "with outputs ['labels', 'boxes', 'scores'] "
+                "(see tools/deployment/export_onnx.py)."
+            )
+        self.output_names = [o.name for o in outputs]
+
+    def __call__(self, images: torch.Tensor, original_sizes: torch.Tensor):
+        input_feed = {
+            self.images_input: images.cpu().numpy(),
+            self.sizes_input: original_sizes.cpu().numpy(),
+        }
+        by_output_name = dict(
+            zip(self.output_names, self.session.run(None, input_feed))
+        )
+        labels = next(v for k, v in by_output_name.items() if "label" in k.lower())
+        boxes = next(v for k, v in by_output_name.items() if "box" in k.lower())
+        scores = next(v for k, v in by_output_name.items() if "score" in k.lower())
+        return (
+            torch.as_tensor(labels),
+            torch.as_tensor(boxes),
+            torch.as_tensor(scores),
+        )
+
+
+def model_info_from_config(cfg: YAMLConfig) -> dict:
+    """Non-model config facts the evaluator needs (shared by both backends)."""
+    return {
+        "remap_mscoco_category": bool(cfg.yaml_cfg.get("remap_mscoco_category", False)),
+        "eval_spatial_size": cfg.yaml_cfg.get("eval_spatial_size"),
+    }
+
+
+def load_torch_model(config_path: Path, checkpoint_path: Path, device: torch.device):
+    """Build the deployed torch (labels, boxes, scores) model + config info."""
     cfg = YAMLConfig(str(config_path), resume=str(checkpoint_path))
     if "HGNetv2" in cfg.yaml_cfg:
         cfg.yaml_cfg["HGNetv2"]["pretrained"] = False
@@ -110,11 +204,24 @@ def load_model(config_path: Path, checkpoint_path: Path, device: torch.device):
     cfg.model.load_state_dict(state)
 
     model = DeployedDFINE(cfg).to(device).eval()
-    info = {
-        "remap_mscoco_category": bool(cfg.yaml_cfg.get("remap_mscoco_category", False)),
-        "eval_spatial_size": cfg.yaml_cfg.get("eval_spatial_size"),
-    }
-    return model, info
+    return model, model_info_from_config(cfg)
+
+
+def load_onnx_model(config_path: Path, onnx_path: Path, device: torch.device):
+    """Build the onnxruntime D-FINE model + config info. Mirrors load_torch_model."""
+    cfg = YAMLConfig(str(config_path), resume=str(onnx_path))
+    if "HGNetv2" in cfg.yaml_cfg:
+        cfg.yaml_cfg["HGNetv2"]["pretrained"] = False
+
+    model = ONNXDFINE(onnx_path, device)
+    return model, model_info_from_config(cfg)
+
+
+def resolve_backend(backend: str, resume: Path) -> str:
+    """Resolve --backend auto: a .onnx resume path implies onnxruntime."""
+    if backend != "auto":
+        return backend
+    return "onnx" if str(resume).lower().endswith(".onnx") else "torch"
 
 
 # ----------------------------------------------------------------------
@@ -178,7 +285,7 @@ class SahiDFineDetector:
 
     def __init__(
         self,
-        model: nn.Module,
+        model: nn.Module | ONNXDFINE,
         device: torch.device,
         input_size: tuple[int, int],
         slice_size: int,
@@ -393,7 +500,7 @@ def _f1(precision: float, recall: float) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
-def print_per_class_table(coco_eval: COCOeval, coco_gt: COCO):
+def print_per_class_table(coco_eval: COCOeval_faster, coco_gt: COCO):
     print("\nPer-class metrics (area=all, max_dets=100):")
     precision = coco_eval.eval["precision"]  # [IoU, recall, class, area, max_dets]
     recall = coco_eval.eval["recall"]  # [IoU, class, area, max_dets]
@@ -545,7 +652,7 @@ def evaluate(
         logger.info("Saved predictions to %s", predictions_file)
 
     coco_dt = coco_gt.loadRes(results) if results else empty_coco_results(coco_gt)
-    coco_eval = COCOeval(coco_gt, coco_dt, "bbox")
+    coco_eval = COCOeval_faster(coco_gt, coco_dt, iouType="bbox")
     coco_eval.params.imgIds = [info["id"] for info in image_infos]
     coco_eval.evaluate()
     coco_eval.accumulate()
@@ -596,6 +703,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--annotations", required=True, type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
+        "--backend", choices=["auto", "torch", "onnx"], default="auto",
+        help="Inference backend. 'auto' picks onnx when --resume ends in .onnx.",
+    )
+    parser.add_argument(
         "--input-size", type=int, default=None,
         help="Square resize size for each tile. Defaults to the config's "
              "eval_spatial_size, then 1280.",
@@ -625,7 +736,7 @@ def parse_args() -> argparse.Namespace:
              "the built-in list.",
     )
     parser.add_argument(
-        "--batch-size", type=int, default=8,
+        "--batch-size", type=int, default=64,
         help="Tiles per model call. Bigger batches speed up inference but use "
              "more GPU memory (tune 2-16 depending on your GPU).",
     )
@@ -661,7 +772,12 @@ def main() -> None:
             raise ValueError("--model-class-names must contain at least one name")
         MODEL_CLASS_NAMES[:] = names
 
-    model, model_info = load_model(args.config, args.resume, device)
+    backend = resolve_backend(args.backend, args.resume)
+    if backend == "onnx":
+        model, model_info = load_onnx_model(args.config, args.resume, device)
+    else:
+        model, model_info = load_torch_model(args.config, args.resume, device)
+    logger.info("Inference backend: %s", backend)
     input_size = resolve_input_size(args.input_size, model_info["eval_spatial_size"])
 
     detector = SahiDFineDetector(
