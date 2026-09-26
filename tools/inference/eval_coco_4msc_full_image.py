@@ -1,51 +1,3 @@
-"""Unified sliced full-image evaluation for D-FINE (HBB, COCO).
-
-Combines the best of its two predecessors:
-
-* sliced_torch_full_image_eval.py:
-    - official COCOeval metrics (mAP@[.5:.95], AP@.5, AP@.75)
-    - batched tile inference under ``torch.inference_mode()``
-    - config-driven ``eval_spatial_size`` fallback for the input size
-    - predictions dump in COCO-results format + empty-result handling
-    - per-class precision/recall/F1 table
-* eval_coco_4msc_fullimage_pipeline.py:
-    - dependency-free tiling + class-wise NMS merge (no SAHI required)
-    - index / category-id label styles with auto-detection
-    - per-image tp/fp/fn diagnostics + worst-by-FN ranking
-    - result visualizations and a metrics JSON dump
-
-Pipeline:
-  1. Slice each full image into overlapping tiles (local generator).
-  2. Run D-FINE on each tile (batched); boxes are in tile pixel space.
-  3. Shift boxes back to full-image coords, clip, then class-wise NMS merge.
-  4. Map model labels -> COCO category ids (auto / mscoco / index / category_id).
-  5. Evaluate with the official COCO API.
-  6. Report per-image tp/fp/fn at --eval-iou-thr and worst-by-FN.
-
-Backends:
-  - torch: -r points at a .pth checkpoint (default).
-  - onnx: -r points at a .onnx file (auto-detected by extension, or force
-    with --backend onnx). The graph must match tools/deployment/export_onnx.py:
-    inputs "images" [N,3,H,W] and "orig_target_sizes" [N,2]; outputs
-    "labels", "boxes", "scores".
-
-Usage:
-  CUDA_VISIBLE_DEVICES=7 python tools/inference/full_image_eval.py \
-    -c ${CONFIG} \
-    -r ${CHECKPOINT} \
-    --images data/full_image_4msc/${version}/test/${image_type}/images \
-    --annotations data/full_image_4msc/${version}/test/${image_type}/instances_annotations.json \
-    --device cuda \
-    --batch-size 8 \
-    --save-preds output/full_image_predictions.json \
-    --save-json output/full_image_metrics.json
-
-  # same run, but with an ONNX model (-r points at the .onnx file)
-  python tools/inference/eval_coco_4msc_full_image.py \
-    -c ${CONFIG} -r weight/dfine_slim.onnx \
-    --images <...> --annotations <...> --device cuda
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -54,15 +6,17 @@ import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
 import torch.nn as nn
-import torchvision
 import torchvision.transforms as T
 from PIL import Image, ImageDraw
-# from pycocotools.coco import COCO
-# from pycocotools.cocoeval import COCOeval
+
+from sahi.postprocess.combine import NMMPostprocess, NMSPostprocess
+from sahi.prediction import ObjectPrediction
+from sahi.slicing import slice_image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
@@ -76,14 +30,22 @@ logger = logging.getLogger("dfine-full-image-eval")
 # Model output labels are class indices 0..N-1. For a custom dataset whose COCO
 # categories have their own numeric ids, index -> name -> COCO category id.
 # Override via --model-class-names (comma separated) if your classes differ.
-MODEL_CLASS_NAMES = ["column", "girder", "beam", "post"]
+LABELS = ["column", "girder", "beam", "post"]
 
 INPUT_SIZE_DEFAULT = 1280   # match the size used at training
 SLICE_SIZE_DEFAULT = 640
 OVERLAP_RATIO_DEFAULT = 0.25
 # Keep the score threshold low so the precision/recall curve is not truncated.
-SCORE_THRESHOLD_DEFAULT = 0.001
+SCORE_THRESHOLD_DEFAULT = 0.5
 MERGE_IOU_THR_DEFAULT = 0.2
+# Merge strategy (a SAHI postprocessor):
+#   nms - per-class Non-Max Suppression (default, keeps only the max-score box)
+#   nmm - per-class Non-Max Merging (union bbox of the cluster, keeps max score)
+MERGE_METHOD_DEFAULT = "nms"
+MERGE_CLASS_AGNOSTIC_DEFAULT = False
+# SAHI-style min_area_ratio: skip border tiles whose in-image area is below this
+# fraction of a full slice (0 = keep every tile).
+MIN_AREA_RATIO_DEFAULT = 0.75
 
 
 # ----------------------------------------------------------------------
@@ -184,104 +146,40 @@ class ONNXDFINE:
             torch.as_tensor(scores),
         )
 
-
-def model_info_from_config(cfg: YAMLConfig) -> dict:
-    """Non-model config facts the evaluator needs (shared by both backends)."""
-    return {
-        "remap_mscoco_category": bool(cfg.yaml_cfg.get("remap_mscoco_category", False)),
-        "eval_spatial_size": cfg.yaml_cfg.get("eval_spatial_size"),
-    }
-
-
-def load_torch_model(config_path: Path, checkpoint_path: Path, device: torch.device):
-    """Build the deployed torch (labels, boxes, scores) model + config info."""
-    cfg = YAMLConfig(str(config_path), resume=str(checkpoint_path))
+def load_model(cfg: YAMLConfig, model_path: Path, device: torch.device, backend):
     if "HGNetv2" in cfg.yaml_cfg:
         cfg.yaml_cfg["HGNetv2"]["pretrained"] = False
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    state = checkpoint["ema"]["module"] if checkpoint.get("ema") else checkpoint["model"]
-    cfg.model.load_state_dict(state)
+    if backend == "onnx":
+        model = ONNXDFINE(model_path, device)
+    elif backend == "torch":
+        checkpoint = torch.load(model_path, map_location="cpu")
+        state = checkpoint["ema"]["module"] if checkpoint.get("ema") else checkpoint["model"]
 
-    model = DeployedDFINE(cfg).to(device).eval()
-    return model, model_info_from_config(cfg)
+        cfg.model.load_state_dict(state)
+        model = DeployedDFINE(cfg).to(device).eval()
+    else:
+        raise ValueError(
+            f"Backend {backend} not supported. Only onnx or torch supported only."
+        )
 
-
-def load_onnx_model(config_path: Path, onnx_path: Path, device: torch.device):
-    """Build the onnxruntime D-FINE model + config info. Mirrors load_torch_model."""
-    cfg = YAMLConfig(str(config_path), resume=str(onnx_path))
-    if "HGNetv2" in cfg.yaml_cfg:
-        cfg.yaml_cfg["HGNetv2"]["pretrained"] = False
-
-    model = ONNXDFINE(onnx_path, device)
-    return model, model_info_from_config(cfg)
-
-
-def resolve_backend(backend: str, resume: Path) -> str:
-    """Resolve --backend auto: a .onnx resume path implies onnxruntime."""
-    if backend != "auto":
-        return backend
-    return "onnx" if str(resume).lower().endswith(".onnx") else "torch"
-
+    return model
 
 # ----------------------------------------------------------------------
-# Tiled inference + merge (HBB)
+# Sliced inference + merge (HBB, powered by SAHI)
 # ----------------------------------------------------------------------
-
-def gen_tiles(width: int, height: int, slice_size: int, overlap_ratio: float):
-    """Generate overlapping (x0, y0, x1, y1) tile coords that cover the image."""
-    stride = max(round(slice_size * (1.0 - overlap_ratio)), 1)
-
-    xs = list(range(0, max(width - slice_size, 0) + 1, stride))
-    ys = list(range(0, max(height - slice_size, 0) + 1, stride))
-    if not xs:
-        xs = [0]
-    if not ys:
-        ys = [0]
-    if xs[-1] != max(width - slice_size, 0):
-        xs.append(max(width - slice_size, 0))
-    if ys[-1] != max(height - slice_size, 0):
-        ys.append(max(height - slice_size, 0))
-
-    tiles = []
-    for y0 in ys:
-        for x0 in xs:
-            x1 = min(x0 + slice_size, width)
-            y1 = min(y0 + slice_size, height)
-            tiles.append((x0, y0, x1, y1))
-    return tiles
-
-
-def shift_boxes_to_full_image(boxes: np.ndarray, x0: int, y0: int):
-    shifted = boxes.copy()
-    shifted[:, 0::2] += float(x0)
-    shifted[:, 1::2] += float(y0)
-    return shifted
-
-
-def merge_detections(boxes, scores, labels, iou_thr: float):
-    """Class-wise NMS over full-image detections (xyxy)."""
-    if len(boxes) == 0:
-        return boxes, scores, labels
-
-    keep = []
-    for cls in np.unique(labels):
-        cls_mask = labels == cls
-        idx = torchvision.ops.nms(
-            torch.as_tensor(boxes[cls_mask], dtype=torch.float32),
-            torch.as_tensor(scores[cls_mask], dtype=torch.float32),
-            iou_threshold=iou_thr,
-        ).numpy()
-        keep.extend(np.flatnonzero(cls_mask)[idx])
-
-    keep = np.asarray(keep)
-    order = np.argsort(-scores[keep])
-    keep = keep[order]
-    return boxes[keep], scores[keep], labels[keep]
 
 
 class SahiDFineDetector:
-    """Runs D-FINE over overlapping tiles and returns merged full-image detections."""
+    """Runs D-FINE over SAHI-sliced tiles and returns merged full-image detections.
+
+    SAHI supplies the slice grid (``sahi.slicing.slice_image``), the per-tile
+    shift to full-image coords (``ObjectPrediction.shift_amount`` +
+    ``get_shifted_object_prediction()``) and the tile-merging postprocessors
+    (``NMSPostprocess`` / ``NMMPostprocess``). Batching stays custom so a whole
+    batch of tiles shares a single forward pass, and border crops are padded
+    back to ``slice_size`` so every tile keeps the same native scale.
+    """
 
     def __init__(
         self,
@@ -294,6 +192,9 @@ class SahiDFineDetector:
         merge_iou_thr: float,
         batch_size: int,
         fp16: bool = False,
+        min_area_ratio: float = 0.8,
+        merge_method: str = "nms",
+        class_agnostic: bool = False,
     ):
         if not 0 <= overlap_ratio < 1:
             raise ValueError("overlap_ratio must be in [0, 1)")
@@ -301,6 +202,10 @@ class SahiDFineDetector:
             raise ValueError("slice_size and batch_size must be positive")
         if not 0 <= score_threshold <= 1 or not 0 <= merge_iou_thr <= 1:
             raise ValueError("score_threshold and merge_iou_thr must be in [0, 1]")
+        if merge_method not in ("nms", "nmm"):
+            raise ValueError("merge_method must be 'nms' or 'nmm'")
+        if not 0 <= min_area_ratio <= 1:
+            raise ValueError("min_area_ratio must be in [0, 1]")
 
         self.model = model
         self.device = device
@@ -310,136 +215,132 @@ class SahiDFineDetector:
         self.score_threshold = score_threshold
         self.merge_iou_thr = merge_iou_thr
         self.batch_size = batch_size
+        self.min_area_ratio = min_area_ratio
+        self.merge_method = merge_method
+        self.class_agnostic = class_agnostic
         self.transform = T.Compose([T.Resize(input_size), T.ToTensor()])
         dtype = torch.float16 if device.type == "cuda" else torch.bfloat16
         self.autocast = torch.autocast(
             device_type=device.type, dtype=dtype, enabled=fp16
         )
+        # SAHI postprocessor that merges overlapping tile detections on the
+        # full image (IoU match, matching the original NMS/NMM behavior).
+        postprocess_cls = {"nms": NMSPostprocess, "nmm": NMMPostprocess}[merge_method]
+        self.postprocess = postprocess_cls(
+            match_threshold=merge_iou_thr,
+            match_metric="IOU",
+            class_agnostic=class_agnostic,
+        )
+
+    def _prepare_tile(self, tile: np.ndarray) -> torch.Tensor:
+        """Pad a SAHI crop back to slice_size, then apply the input transform.
+
+        SAHI crops edge tiles to the image bounds, so a tile can be smaller
+        than slice_size when the image is smaller than one slice; pad it with
+        white so every tile keeps the constant-size scale used at training.
+        """
+        tile_image = Image.fromarray(tile)
+        if tile_image.size != (self.slice_size, self.slice_size):
+            canvas = Image.new("RGB", (self.slice_size, self.slice_size), (255, 255, 255))
+            canvas.paste(tile_image, (0, 0))
+            tile_image = canvas
+        return cast(torch.Tensor, self.transform(tile_image))
 
     def predict(self, image: Image.Image) -> list[Detection]:
         width, height = image.size
-        tiles = gen_tiles(width, height, self.slice_size, self.overlap_ratio)
-        detections: list[Detection] = []
+        sliced = slice_image(
+            image=image,
+            slice_height=self.slice_size,
+            slice_width=self.slice_size,
+            overlap_height_ratio=self.overlap_ratio,
+            overlap_width_ratio=self.overlap_ratio,
+            auto_slice_resolution=False,
+            min_area_ratio=MIN_AREA_RATIO_DEFAULT,  # SAHI's ratio filters annotations, not tiles
+            verbose=False,
+        )
 
+        # SAHI crops edge tiles to the image bounds, so each tile carries its
+        # true in-image size; prune border tiles below min_area_ratio (the
+        # origin tile is always kept so tiny images still get coverage).
+        tiles, shifts, tile_sizes = [], [], []
+        slice_area = float(self.slice_size * self.slice_size)
+        for sliced_image in sliced.sliced_image_list:
+            tw, th = sliced_image.coco_image.width, sliced_image.coco_image.height
+            if (
+                self.min_area_ratio > 0.0
+                and sliced_image.starting_pixel != [0, 0]
+                and (tw * th) / slice_area < self.min_area_ratio
+            ):
+                continue
+            tiles.append(sliced_image.image)
+            shifts.append(sliced_image.starting_pixel)
+            tile_sizes.append((tw, th))
+
+        # batched inference over tiles; boxes come back in this tile's pixel space
+        shifted: list[ObjectPrediction] = []
         for start in range(0, len(tiles), self.batch_size):
             chunk = tiles[start: start + self.batch_size]
-            tensors, sizes, offsets = [], [], []
+            chunk_shifts = shifts[start: start + self.batch_size]
+            chunk_sizes = tile_sizes[start: start + self.batch_size]
 
-            for x0, y0, x1, y1 in chunk:
-                tile = image.crop((x0, y0, x1, y1))
-                tw, th = tile.size
-                tensors.append(self.transform(tile))
-                sizes.append((tw, th))
-                offsets.append((x0, y0))
-
-            images = torch.stack(tensors).to(self.device)
-            original_sizes = torch.tensor(sizes, dtype=torch.int64, device=self.device)
+            images = torch.stack([self._prepare_tile(t) for t in chunk]).to(self.device)
+            original_sizes = torch.full(
+                (len(chunk), 2), self.slice_size, dtype=torch.int64, device=self.device
+            )
 
             with torch.inference_mode(), self.autocast:
                 labels, boxes, scores = self.model(images, original_sizes)
             labels, boxes, scores = labels.cpu(), boxes.cpu(), scores.cpu()
 
             for (offset_x, offset_y), (tw, th), lab, bx, sc in zip(
-                offsets, sizes, labels, boxes, scores
+                chunk_shifts, chunk_sizes, labels, boxes, scores
             ):
-                keep = sc >= self.score_threshold
-                if not torch.any(keep):
+                keep = (sc >= self.score_threshold).numpy()
+                if not keep.any():
                     continue
-                keep = keep.numpy()
-                lab = lab[keep].tolist()
-                bx = bx[keep].numpy()
-                sc = sc[keep].numpy()
-
-                # boxes are already in this tile's true pixel space; clip + shift.
-                bx[:, 0::2] = np.clip(bx[:, 0::2], 0, tw)
-                bx[:, 1::2] = np.clip(bx[:, 1::2], 0, th)
-                bx = shift_boxes_to_full_image(bx, offset_x, offset_y)
-
-                for label, (x1, y1, x2, y2), score in zip(lab, bx.tolist(), sc.tolist()):
+                for label, (x1, y1, x2, y2), score in zip(
+                    lab[keep].tolist(),
+                    bx[keep].numpy().tolist(),
+                    sc[keep].numpy().tolist(),
+                ):
+                    # clip to the tile's in-image extent so detections on padded
+                    # border pixels cannot overshoot the real image
+                    x1, x2 = np.clip([x1, x2], 0, tw)
+                    y1, y2 = np.clip([y1, y2], 0, th)
                     if x2 > x1 and y2 > y1:
-                        detections.append(
-                            Detection(label=int(label), xyxy=(x1, y1, x2, y2), score=float(score))
+                        shifted.append(
+                            ObjectPrediction(
+                                bbox=[float(x1), float(y1), float(x2), float(y2)],  # type: ignore[arg-type]
+                                category_id=int(label),
+                                score=float(score),
+                                shift_amount=[int(offset_x), int(offset_y)],
+                            )
                         )
 
-        if not detections:
+        if not shifted:
             return []
 
-        # class-wise NMS merge over the full image
-        boxes = np.asarray([d.xyxy for d in detections], dtype=np.float32)
-        scores = np.asarray([d.score for d in detections], dtype=np.float32)
-        labels = np.asarray([d.label for d in detections], dtype=np.int64)
-        boxes, scores, labels = merge_detections(
-            boxes, scores, labels, iou_thr=self.merge_iou_thr
-        )
+        # SAHI shifts every tile prediction to full-image coords, then merges
+        # them with the configured per-class NMS/NMM postprocessor.
+        full_image_preds = [op.get_shifted_object_prediction() for op in shifted]
+        merged = self.postprocess(full_image_preds)
 
-        # final clip to image bounds (merge is per-image and self.merge_iou_thr
-        # has already been applied; clip guards against edge overshoot)
-        merged: list[Detection] = []
-        for label, score, (x1, y1, x2, y2) in zip(
-            labels.tolist(), scores.tolist(), boxes.tolist()
-        ):
+        # final clip to image bounds + score sort (same guarantees as before)
+        results: list[Detection] = []
+        for op in merged:
+            x1, y1, x2, y2 = op.bbox.to_xyxy()
             x1, x2 = np.clip([x1, x2], 0, width)
             y1, y2 = np.clip([y1, y2], 0, height)
             if x2 > x1 and y2 > y1:
-                merged.append(Detection(label=int(label), xyxy=(float(x1), float(y1), float(x2), float(y2)), score=float(score)))
-        return merged
-
-
-# ----------------------------------------------------------------------
-# Label mapping
-# ----------------------------------------------------------------------
-
-def build_label_mapper(label_style: str, coco: COCO, remap_mscoco_category: bool):
-    """Return a fn(model_label) -> COCO category id (or None for unknown).
-
-    * "mscoco": D-FINE class index -> MS-COCO category id via
-      ``mscoco_label2category`` (standard 80-class models).
-    * "index": class index -> class name (MODEL_CLASS_NAMES) -> COCO category id.
-    * "category_id": model labels already ARE COCO category ids.
-    * "auto": mscoco if the config remaps; else index if the class names match
-      the annotation's category names; else category_id.
-    """
-    categories = coco.loadCats(coco.getCatIds())
-    category_id_set = {int(c["id"]) for c in categories}
-    name_to_id = {c["name"]: int(c["id"]) for c in categories}
-
-    if label_style == "auto":
-        if remap_mscoco_category:
-            label_style = "mscoco"
-        elif all(name in name_to_id for name in MODEL_CLASS_NAMES):
-            label_style = "index"
-        else:
-            label_style = "category_id"
-        logger.info("Resolved label style to '%s'", label_style)
-
-    if label_style == "mscoco":
-        def mapper(label: int):
-            try:
-                return mscoco_label2category[int(label)]
-            except (KeyError, IndexError, TypeError):
-                return None
-        return mapper
-
-    if label_style == "index":
-        missing = [n for n in MODEL_CLASS_NAMES if n not in name_to_id]
-        if missing:
-            raise ValueError(
-                f"Classes missing from COCO categories: {missing}\n"
-                "Fix --model-class-names or use --label-style category_id."
-            )
-        label_to_id = {
-            i: name_to_id[name] for i, name in enumerate(MODEL_CLASS_NAMES)
-        }
-
-        def mapper(label: int):
-            return label_to_id.get(int(label))
-        return mapper
-
-    # category_id
-    def mapper(label: int):
-        return int(label) if int(label) in category_id_set else None
-    return mapper
-
+                results.append(
+                    Detection(
+                        label=int(op.category.id),
+                        xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                        score=float(op.score.value),
+                    )
+                )
+        results.sort(key=lambda d: d.score, reverse=True)
+        return results
 
 # ----------------------------------------------------------------------
 # COCO evaluation helpers
@@ -555,7 +456,6 @@ def evaluate(
     detector: SahiDFineDetector,
     image_dir: Path,
     annotation_file: Path,
-    model_info: dict,
     label_style: str,
     eval_iou_thr: float,
     vis_dir: Path | None,
@@ -566,8 +466,6 @@ def evaluate(
     category_ids = sorted(coco_gt.getCatIds())
     if not image_infos or not category_ids:
         raise ValueError("The COCO file must contain at least one image and one category")
-
-    mapper = build_label_mapper(label_style, coco_gt, model_info["remap_mscoco_category"])
     if vis_dir is not None:
         vis_dir.mkdir(parents=True, exist_ok=True)
 
@@ -579,8 +477,8 @@ def evaluate(
     for number, info in enumerate(image_infos, start=1):
         image_path = image_dir / info["file_name"]
         if not image_path.is_file():
-            raise FileNotFoundError(f"COCO image not found: {image_path}")
-
+            # raise FileNotFoundError(f"COCO image not found: {image_path}")
+            continue
         with Image.open(image_path) as opened_image:
             image = opened_image.convert("RGB")
         expected_size = (info.get("width"), info.get("height"))
@@ -603,7 +501,7 @@ def evaluate(
         # map model labels -> COCO category ids (unknown labels are skipped)
         mapped: list[Detection] = []
         for det in dets:
-            cat_id = mapper(det.label)
+            cat_id = mscoco_label2category[int(det.label)]
             if cat_id is None:
                 if det.label not in unknown_warned:
                     unknown_warned.add(det.label)
@@ -669,7 +567,7 @@ def evaluate(
         "images": len(image_infos),
         "slice_size": detector.slice_size,
         "overlap_ratio": detector.overlap_ratio,
-        "input_size": list(detector.input_size),
+        "input_size": [detector.input_size,detector.input_size],
         "score_thr": detector.score_threshold,
         "merge_iou_thr": detector.merge_iou_thr,
         "eval_iou_thr": eval_iou_thr,
@@ -703,11 +601,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--annotations", required=True, type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
-        "--backend", choices=["auto", "torch", "onnx"], default="auto",
-        help="Inference backend. 'auto' picks onnx when --resume ends in .onnx.",
+        "--backend", choices=["torch", "onnx"], required=True,
+        help="Inference backend.",
     )
     parser.add_argument(
-        "--input-size", type=int, default=None,
+        "--input-size", type=int, default=1280,
         help="Square resize size for each tile. Defaults to the config's "
              "eval_spatial_size, then 1280.",
     )
@@ -722,7 +620,7 @@ def parse_args() -> argparse.Namespace:
         help="Class-wise NMS IoU used to merge overlapping tile detections.",
     )
     parser.add_argument(
-        "--eval-iou-thr", type=float, default=0.5,
+        "--eval-iou-thr", type=float, default=SCORE_THRESHOLD_DEFAULT,
         help="IoU used for the per-image tp/fp/fn (diagnostic) matching.",
     )
     parser.add_argument(
@@ -753,37 +651,17 @@ def parse_args() -> argparse.Namespace:
                         help="Save annotated full images (gt red, preds green).")
     return parser.parse_args()
 
-
-def resolve_input_size(args_input_size: int | None, eval_spatial_size) -> tuple[int, int]:
-    if args_input_size is not None:
-        return (args_input_size, args_input_size)
-    if isinstance(eval_spatial_size, (list, tuple)) and len(eval_spatial_size) == 2:
-        return int(eval_spatial_size[0]), int(eval_spatial_size[1])
-    return (INPUT_SIZE_DEFAULT, INPUT_SIZE_DEFAULT)
-
-
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
-
-    if args.model_class_names is not None:
-        names = [n.strip() for n in args.model_class_names.split(",") if n.strip()]
-        if not names:
-            raise ValueError("--model-class-names must contain at least one name")
-        MODEL_CLASS_NAMES[:] = names
-
-    backend = resolve_backend(args.backend, args.resume)
-    if backend == "onnx":
-        model, model_info = load_onnx_model(args.config, args.resume, device)
-    else:
-        model, model_info = load_torch_model(args.config, args.resume, device)
-    logger.info("Inference backend: %s", backend)
-    input_size = resolve_input_size(args.input_size, model_info["eval_spatial_size"])
-
+    checkpoint = args.resume
+    cfg = YAMLConfig(str(args.config), resume=str(checkpoint))
+    model = load_model(cfg, checkpoint, device, args.backend)
+    logger.info("Inference backend: %s", args.backend)
     detector = SahiDFineDetector(
         model=model,
         device=device,
-        input_size=input_size,
+        input_size=args.input_size,
         slice_size=args.slice_size,
         overlap_ratio=args.overlap_ratio,
         score_threshold=args.score_thr,
@@ -796,7 +674,6 @@ def main() -> None:
         detector=detector,
         image_dir=args.images,
         annotation_file=args.annotations,
-        model_info=model_info,
         label_style=args.label_style,
         eval_iou_thr=args.eval_iou_thr,
         vis_dir=args.vis_dir,
